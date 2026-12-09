@@ -1,0 +1,93 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "numpy>=2.0",
+#   "opencv-python-headless>=4.8",
+#   "Pillow>=10.0",
+# ]
+# ///
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageGrab, UnidentifiedImageError
+
+
+class QrScanError(Exception):
+    pass
+
+
+def image_to_cv(image: Image.Image) -> np.ndarray:
+    rgb = image.convert("RGB")
+    return cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
+
+
+def read_image(path: Path) -> np.ndarray:
+    try:
+        with Image.open(path) as image:
+            return image_to_cv(image)
+    except (FileNotFoundError, PermissionError) as exc:
+        raise QrScanError(f"cannot open {path}: {exc.strerror}") from exc
+    except (UnidentifiedImageError, OSError) as exc:
+        raise QrScanError(f"cannot read image {path}: {exc}") from exc
+
+
+def read_clipboard() -> np.ndarray:
+    try:
+        clipboard = ImageGrab.grabclipboard()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise QrScanError(f"cannot read the clipboard: {exc}") from exc
+
+    if clipboard is None:
+        raise QrScanError("the clipboard does not contain an image")
+
+    # Pillow returns file paths when files rather than image data were copied.
+    if isinstance(clipboard, list):
+        if len(clipboard) != 1:
+            raise QrScanError("copy one image or image file to the clipboard")
+        return read_image(Path(clipboard[0]))
+
+    return image_to_cv(clipboard)
+
+
+def decode(image: np.ndarray) -> str:
+    detector = cv2.QRCodeDetector()
+    text, _, _ = detector.detectAndDecode(image)
+    if text:
+        return text
+
+    # Small, densely packed QR codes often have too few pixels per module for
+    # OpenCV's detector. Nearest-neighbor scaling preserves their sharp edges.
+    for scale in (2, 3, 4):
+        enlarged = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+        text, _, _ = detector.detectAndDecode(enlarged)
+        if text:
+            return text
+
+    raise QrScanError("no QR code found")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Decode a QR code from an image file or the clipboard."
+    )
+    parser.add_argument("input", nargs="?", type=Path, help="PNG or JPEG image")
+    args = parser.parse_args()
+
+    try:
+        image = read_image(args.input) if args.input else read_clipboard()
+        sys.stdout.write(decode(image) + "\n")
+    except QrScanError as exc:
+        print(f"qrscan: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
